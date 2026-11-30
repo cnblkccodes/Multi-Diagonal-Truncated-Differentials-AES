@@ -36,10 +36,6 @@
 #error Invalid experiment parameters
 #endif
 
-/* ============================================================
-   XOSHIRO128++ PRNG
-   ============================================================ */
-
 static uint32_t rng_state[4];
 
 static inline uint32_t rotl(const uint32_t x, int k)
@@ -76,25 +72,12 @@ static void init_prng(uint32_t seed)
         next_prng();
 }
 
-/* ============================================================
-   Small-AES â€” CMR05
-   State:
-       0   4   8  12
-       1   5   9  13
-       2   6  10  14
-       3   7  11  15
-   ============================================================ */
-
 static const uint8_t SMALL_AES_SBOX[16] = {
     0x6, 0xB, 0x5, 0x4,
     0x2, 0xE, 0x7, 0xA,
     0x9, 0xD, 0xF, 0xC,
     0x3, 0x1, 0x0, 0x8
 };
-
-/* ============================================================
-   GF(2^4), polynomial x^4 + x + 1
-   ============================================================ */
 
 static uint8_t gf16_mul(uint8_t a, uint8_t b)
 {
@@ -195,10 +178,6 @@ static void add_round_key(
         state[i] ^= RK[i] & 0xF;
 }
 
-/* ============================================================
-   Key schedule
-   ============================================================ */
-
 static void small_aes_key_schedule(
     const uint8_t key[KEY_BYTES],
     uint8_t round_keys[ROUNDS + 1][STATE_NIBBLES])
@@ -240,10 +219,6 @@ static void small_aes_key_schedule(
     }
 }
 
-/* ============================================================
-   Rounds
-   ============================================================ */
-
 static void small_aes_round(
     uint8_t state[STATE_NIBBLES],
     const uint8_t RK[STATE_NIBBLES])
@@ -274,15 +249,6 @@ static void small_aes_encrypt(
 
     small_aes_final_round(state, round_keys[ROUNDS]);
 }
-
-/* ============================================================
-   Experiment:
-   Active input nibble positions: 0, 5, 10, and 15.
-   All other 12 nibbles are fixed within each structure.
-
-   Each structure contains 16*16*16*16 = 65536 plaintexts.
-   Each structure has 1658880000 unordered pairs with exactly four active nibbles.
-   ============================================================ */
 
 static void generate_fixed_part(uint8_t fixed[16], uint64_t index, uint64_t mul, uint64_t offset)
 {
@@ -407,7 +373,6 @@ static inline void update_counters(
         ++counters[C_AT_LEAST_2_PASSIVE];
 }
 
-
 static int valid_pair(int a,int b)
 {
     unsigned d=(unsigned)(a^b);
@@ -435,8 +400,7 @@ static int self_test(void)
     }
     return hist[0]==1 && hist[1]==60 && hist[2]==1350 && hist[3]==13500 && hist[4]==50625;
 }
-/* Bucket ciphertext indices by their 16-bit inverse-diagonal value.
-   Count each candidate only in its lowest-numbered passive diagonal. */
+
 static void count_structure(const uint8_t ct[65536][16],uint64_t c[14])
 {
     static const unsigned pos[4][4]={{0,7,10,13},{1,4,11,14},{2,5,8,15},{3,6,9,12}};
@@ -503,7 +467,7 @@ int main(void)
     fprintf(out,"seed=%" PRIu32 " keys=%d structures/key=1\n",seed,NUM_KEYS);
     uint64_t total[14]={0}, total_pairs=0;
     double start=omp_get_wtime();
-    /* Generate randomness serially in batches; parallelize over keys. */
+
     enum { BATCH=120 };
     for(int base=0;base<NUM_KEYS;base+=BATCH) {
         int n=NUM_KEYS-base; if(n>BATCH)n=BATCH;
@@ -545,4 +509,3 @@ int main(void)
     fprintf(out,"Execution time: %.3f s\n",omp_get_wtime()-start);
     fclose(out);return 0;
 }
-
