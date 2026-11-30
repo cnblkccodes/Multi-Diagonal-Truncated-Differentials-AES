@@ -8,7 +8,7 @@
 #include <inttypes.h>
 
 #ifndef NUM_KEYS
-#define NUM_KEYS 100
+#define NUM_KEYS 500000
 #endif
 #ifndef NUM_THREADS
 #define NUM_THREADS 12
@@ -23,7 +23,7 @@
 #define ROUNDS               5
 
 #ifndef STRUCTURES_LOG2
-#define STRUCTURES_LOG2 12
+#define STRUCTURES_LOG2 0
 #endif
 #define NUM_STRUCTURES (UINT64_C(1) << STRUCTURES_LOG2)
 #define PAIRS_PER_STRUCTURE UINT64_C(1658880000)
@@ -32,9 +32,13 @@
 #ifndef BRUTE_FORCE
 #define BRUTE_FORCE 0
 #endif
-#if NUM_KEYS < 1 || NUM_THREADS < 1 || STRUCTURES_LOG2 < 2 || STRUCTURES_LOG2 > 48
+#if NUM_KEYS < 1 || NUM_THREADS < 1 || STRUCTURES_LOG2 != 0
 #error Invalid experiment parameters
 #endif
+
+/* ============================================================
+   XOSHIRO128++ PRNG
+   ============================================================ */
 
 static uint32_t rng_state[4];
 
@@ -72,12 +76,25 @@ static void init_prng(uint32_t seed)
         next_prng();
 }
 
+/* ============================================================
+   Small-AES â€” CMR05
+   State:
+       0   4   8  12
+       1   5   9  13
+       2   6  10  14
+       3   7  11  15
+   ============================================================ */
+
 static const uint8_t SMALL_AES_SBOX[16] = {
     0x6, 0xB, 0x5, 0x4,
     0x2, 0xE, 0x7, 0xA,
     0x9, 0xD, 0xF, 0xC,
     0x3, 0x1, 0x0, 0x8
 };
+
+/* ============================================================
+   GF(2^4), polynomial x^4 + x + 1
+   ============================================================ */
 
 static uint8_t gf16_mul(uint8_t a, uint8_t b)
 {
@@ -178,6 +195,10 @@ static void add_round_key(
         state[i] ^= RK[i] & 0xF;
 }
 
+/* ============================================================
+   Key schedule
+   ============================================================ */
+
 static void small_aes_key_schedule(
     const uint8_t key[KEY_BYTES],
     uint8_t round_keys[ROUNDS + 1][STATE_NIBBLES])
@@ -219,6 +240,10 @@ static void small_aes_key_schedule(
     }
 }
 
+/* ============================================================
+   Rounds
+   ============================================================ */
+
 static void small_aes_round(
     uint8_t state[STATE_NIBBLES],
     const uint8_t RK[STATE_NIBBLES])
@@ -249,6 +274,15 @@ static void small_aes_encrypt(
 
     small_aes_final_round(state, round_keys[ROUNDS]);
 }
+
+/* ============================================================
+   Experiment:
+   Active input nibble positions: 0, 5, 10, and 15.
+   All other 12 nibbles are fixed within each structure.
+
+   Each structure contains 16*16*16*16 = 65536 plaintexts.
+   Each structure has 1658880000 unordered pairs with exactly four active nibbles.
+   ============================================================ */
 
 static void generate_fixed_part(uint8_t fixed[16], uint64_t index, uint64_t mul, uint64_t offset)
 {
@@ -373,6 +407,7 @@ static inline void update_counters(
         ++counters[C_AT_LEAST_2_PASSIVE];
 }
 
+
 static int valid_pair(int a,int b)
 {
     unsigned d=(unsigned)(a^b);
@@ -400,7 +435,8 @@ static int self_test(void)
     }
     return hist[0]==1 && hist[1]==60 && hist[2]==1350 && hist[3]==13500 && hist[4]==50625;
 }
-
+/* Bucket ciphertext indices by their 16-bit inverse-diagonal value.
+   Count each candidate only in its lowest-numbered passive diagonal. */
 static void count_structure(const uint8_t ct[65536][16],uint64_t c[14])
 {
     static const unsigned pos[4][4]={{0,7,10,13},{1,4,11,14},{2,5,8,15},{3,6,9,12}};
@@ -457,79 +493,56 @@ static int validate_counting(void) {
 }
 int main(void)
 {
-    if(!self_test()) {fprintf(stderr,"Structure self-test failed\n");return 1;}
-    printf("Structure self-test passed: 50625 exact m=4 differences per plaintext; 1658880000 pairs/structure\n");
-    if(NUM_STRUCTURES > UINT64_MAX/PAIRS_PER_STRUCTURE/(uint64_t)NUM_KEYS) {fprintf(stderr,"Pair count overflow\n");return 1;}
-    printf("Checking grouping against brute-force (one full structure)...\n"); fflush(stdout);
-    if(!validate_counting()) {fprintf(stderr,"Grouping self-test failed\n");return 1;}
-    printf("Grouping self-test passed: one full structure vs brute-force\n");
-    printf("Counting method: %s\n",BRUTE_FORCE?"brute-force":"grouped"); fflush(stdout);
+    if(!self_test() || !validate_counting()) {fprintf(stderr,"Self-test failed\n");return 1;}
+    printf("Structure and grouping self-tests passed\n");
     uint32_t seed=RNG_SEED;
     init_prng(seed);
     omp_set_dynamic(0); omp_set_num_threads(NUM_THREADS);
-    #pragma omp parallel
-    {
-        #pragma omp single
-        printf("OpenMP threads: %d | seed=%" PRIu32 "\n",omp_get_num_threads(),seed);
-    }
-    const uint64_t pairs_per_key=NUM_STRUCTURES*PAIRS_PER_STRUCTURE;
+    FILE *out=fopen("theorem1_m4_125000_keys.txt","w");
+    if(!out) {perror("results file");return 1;}
+    fprintf(out,"seed=%" PRIu32 " keys=%d structures/key=1\n",seed,NUM_KEYS);
     uint64_t total[14]={0}, total_pairs=0;
-    printf("Small-AES m=4 | rounds=%d keys=%d structures/key=%" PRIu64 " pairs/key=%" PRIu64 "\n",ROUNDS,NUM_KEYS,NUM_STRUCTURES,pairs_per_key);
-    for(int k=0;k<NUM_KEYS;++k) {
-        uint8_t key[8],rk[ROUNDS+1][16];
-        for(int i=0;i<8;++i) key[i]=(uint8_t)next_prng();
-        small_aes_key_schedule(key,rk);
-        uint64_t mul=(uint64_t)next_prng()<<32; mul|=next_prng(); mul|=1;
-        uint64_t offset=(uint64_t)next_prng()<<32; offset|=next_prng();
-        uint64_t counts[14]={0}, tested=0;
-        double start=omp_get_wtime();
-        printf("KEY %d/%d | master key=",k+1,NUM_KEYS);
-        for(int i=0;i<8;++i) printf("%02x",(unsigned)key[i]);
-        printf("\n"); fflush(stdout);
-        for(unsigned stage=0;stage<4;++stage) {
-            uint64_t begin=NUM_STRUCTURES*stage/4,end=NUM_STRUCTURES*(stage+1)/4;
-            #pragma omp parallel
-            {
-                uint64_t local[14]={0}, local_pairs=0;
-                #pragma omp for schedule(static)
-                for(uint64_t j=begin;j<end;++j) {
-                    uint8_t fixed[16];
-                    uint8_t (*ct)[16]=malloc(65536*sizeof *ct);
-                    if(!ct) abort();
-                    generate_fixed_part(fixed,j,mul,offset);
-                    for(int a=0;a<65536;++a) {
-                        generate_plaintext(ct[a],fixed,a>>12,(a>>8)&15,(a>>4)&15,a&15);
-                        small_aes_encrypt(ct[a],rk);
-                    }
-                    uint64_t one[14]={0};
-                    if(BRUTE_FORCE) brute(ct,one); else count_structure(ct,one);
-#ifdef VERIFY_BRUTE
-                    uint64_t reference[14]={0};
-                    for(int a=0;a<65536;++a) for(int b=a+1;b<65536;++b)
-                        if(valid_pair(a,b)) update_counters(reference,get_passive_inverse_diagonal_mask(ct[a],ct[b]));
-                    for(int i=0;i<14;++i) if(reference[i]!=one[i]) abort();
-#endif
-                    for(int i=0;i<14;++i) local[i]+=one[i];
-                    free(ct);
-                    local_pairs+=PAIRS_PER_STRUCTURE;
-                }
-                #pragma omp critical
-                {
-                    for(int i=0;i<14;++i) counts[i]+=local[i];
-                    tested+=local_pairs;
-                }
-            }
-            if(tested!=end*PAIRS_PER_STRUCTURE) {fprintf(stderr,"Pair count mismatch\n");return 1;}
-            double elapsed=omp_get_wtime()-start;
-            printf("KEY %d/%d | Progress: %u%% | Structures=%" PRIu64 "/%" PRIu64 " | Pairs=%" PRIu64 " | Elapsed=%.1f s | ETA=%.1f s\n",k+1,NUM_KEYS,25*(stage+1),end,NUM_STRUCTURES,tested,elapsed,elapsed*(3-stage)/(stage+1));
-            fflush(stdout);
+    double start=omp_get_wtime();
+    /* Generate randomness serially in batches; parallelize over keys. */
+    enum { BATCH=120 };
+    for(int base=0;base<NUM_KEYS;base+=BATCH) {
+        int n=NUM_KEYS-base; if(n>BATCH)n=BATCH;
+        uint8_t keys[BATCH][8], fixed[BATCH][16];
+        uint64_t counts[BATCH][14]={{0}};
+        for(int k=0;k<n;++k) {
+            for(int j=0;j<8;++j) keys[k][j]=(uint8_t)next_prng();
+            for(int j=0;j<16;++j) fixed[k][j]=(j==0||j==5||j==10||j==15)?0:(uint8_t)(next_prng()&15);
         }
-        if(counts[C_AT_LEAST_1_PASSIVE]>tested || tested!=pairs_per_key || counts[C_AT_LEAST_1_PASSIVE]!=counts[C_EXACTLY_1_PASSIVE]+counts[C_AT_LEAST_2_PASSIVE] || counts[C_AT_LEAST_2_PASSIVE]<counts[C_EXACTLY_2_PASSIVE]) {fprintf(stderr,"Counter consistency failure\n");return 1;}
-        for(int i=0;i<14;++i) total[i]+=counts[i];
-        total_pairs+=tested;
-        char label[64]; snprintf(label,sizeof label,"KEY %d FINISHED",k+1);
-        report(label,counts,tested);
+        #pragma omp parallel for schedule(static)
+        for(int k=0;k<n;++k) {
+            uint8_t rk[ROUNDS+1][16];
+            small_aes_key_schedule(keys[k],rk);
+            uint8_t (*ct)[16]=malloc(65536*sizeof *ct);
+            if(!ct) abort();
+            for(int a=0;a<65536;++a) {
+                generate_plaintext(ct[a],fixed[k],a>>12,(a>>8)&15,(a>>4)&15,a&15);
+                small_aes_encrypt(ct[a],rk);
+            }
+            if(BRUTE_FORCE) brute(ct,counts[k]); else count_structure(ct,counts[k]);
+            free(ct);
+        }
+        for(int k=0;k<n;++k) {
+            uint64_t *c=counts[k];
+            if(c[C_AT_LEAST_1_PASSIVE]>PAIRS_PER_STRUCTURE || c[C_AT_LEAST_1_PASSIVE]!=c[C_EXACTLY_1_PASSIVE]+c[C_AT_LEAST_2_PASSIVE] || c[C_AT_LEAST_2_PASSIVE]<c[C_EXACTLY_2_PASSIVE]) abort();
+            fprintf(out,"KEY %d",base+k+1);
+            for(int j=0;j<14;++j) {total[j]+=c[j];fprintf(out," %" PRIu64,c[j]);}
+            fputc('\n',out);
+            total_pairs+=PAIRS_PER_STRUCTURE;
+        }
+        double elapsed=omp_get_wtime()-start;
+        printf("KEYS %d/%d | Pairs=%" PRIu64 " | Elapsed=%.1f s | ETA=%.1f s\n",base+n,NUM_KEYS,total_pairs,elapsed,elapsed*(NUM_KEYS-base-n)/(base+n));
+        fflush(stdout); fflush(out);
     }
     report("ALL KEYS FINISHED",total,total_pairs);
-    return 0;
+    fprintf(out,"ALL KEYS FINISHED | Pairs=%" PRIu64 "\n",total_pairs);
+    for(int j=0;j<14;++j) fprintf(out,"%s | count=%" PRIu64 " p=%.17g\n",COUNTER_NAMES[j],total[j],(double)total[j]/total_pairs);
+    fprintf(out,"Exactly 0 passive | count=%" PRIu64 " p=%.17g\n",total_pairs-total[C_AT_LEAST_1_PASSIVE],(double)(total_pairs-total[C_AT_LEAST_1_PASSIVE])/total_pairs);
+    fprintf(out,"Execution time: %.3f s\n",omp_get_wtime()-start);
+    fclose(out);return 0;
 }
+
