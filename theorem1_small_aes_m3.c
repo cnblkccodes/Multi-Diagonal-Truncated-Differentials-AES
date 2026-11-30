@@ -7,8 +7,25 @@
 #include <math.h>
 #include <inttypes.h>
 
+#include <stdarg.h>
+static FILE *result_log;
+static void close_log(void) { if(result_log) fclose(result_log); }
+static int start_log(void) {
+    char name[100]; time_t now=time(NULL); struct tm *t=localtime(&now);
+    if(!t || !strftime(name,sizeof name,"m3_sonuclar_%Y%m%d_%H%M%S.txt",t)) return 0;
+    result_log=fopen(name,"w"); if(!result_log) return 0;
+    atexit(close_log); printf("Result log: %s\n",name); fprintf(result_log,"Result log: %s\n",name); fflush(result_log); return 1;
+}
+static int log_printf(const char *fmt, ...) {
+    va_list a,b; va_start(a,fmt); va_copy(b,a);
+    int r=vfprintf(stdout,fmt,a); va_end(a); fflush(stdout);
+    if(result_log) { if(vfprintf(result_log,fmt,b)<0 || fflush(result_log)!=0) { va_end(b); fprintf(stderr,"Log write failed\n"); exit(EXIT_FAILURE); } }
+    va_end(b); return r;
+}
+#define printf(...) log_printf(__VA_ARGS__)
+
 #ifndef NUM_KEYS
-#define NUM_KEYS 100
+#define NUM_KEYS 125000
 #endif
 #ifndef NUM_THREADS
 #define NUM_THREADS 12
@@ -23,7 +40,7 @@
 #define ROUNDS               5
 
 #ifndef STRUCTURES_LOG2
-#define STRUCTURES_LOG2 21
+#define STRUCTURES_LOG2 9
 #endif
 #if STRUCTURES_LOG2 < 2 || STRUCTURES_LOG2 > 52
 #error Invalid structure exponent
@@ -32,6 +49,10 @@
 #define PAIRS_PER_STRUCTURE UINT64_C(6912000)
 #define TEXTS_PER_STRUCTURE  4096
 #define NUM_COUNTERS         14
+
+/* ============================================================
+   XOSHIRO128++ PRNG
+   ============================================================ */
 
 static uint32_t rng_state[4];
 
@@ -69,12 +90,25 @@ static void init_prng(uint32_t seed)
         next_prng();
 }
 
+/* ============================================================
+   Small-AES â€” CMR05
+   State:
+       0   4   8  12
+       1   5   9  13
+       2   6  10  14
+       3   7  11  15
+   ============================================================ */
+
 static const uint8_t SMALL_AES_SBOX[16] = {
     0x6, 0xB, 0x5, 0x4,
     0x2, 0xE, 0x7, 0xA,
     0x9, 0xD, 0xF, 0xC,
     0x3, 0x1, 0x0, 0x8
 };
+
+/* ============================================================
+   GF(2^4), polynomial x^4 + x + 1
+   ============================================================ */
 
 static uint8_t gf16_mul(uint8_t a, uint8_t b)
 {
@@ -175,6 +209,10 @@ static void add_round_key(
         state[i] ^= RK[i] & 0xF;
 }
 
+/* ============================================================
+   Key schedule
+   ============================================================ */
+
 static void small_aes_key_schedule(
     const uint8_t key[KEY_BYTES],
     uint8_t round_keys[ROUNDS + 1][STATE_NIBBLES])
@@ -216,6 +254,10 @@ static void small_aes_key_schedule(
     }
 }
 
+/* ============================================================
+   Rounds
+   ============================================================ */
+
 static void small_aes_round(
     uint8_t state[STATE_NIBBLES],
     const uint8_t RK[STATE_NIBBLES])
@@ -246,6 +288,15 @@ static void small_aes_encrypt(
 
     small_aes_final_round(state, round_keys[ROUNDS]);
 }
+
+/* ============================================================
+   Experiment:
+   Active input nibble positions: 0, 5, and 10.
+   All other 13 nibbles are fixed within each structure.
+
+   Each structure contains 16*16*16 = 4096 plaintexts.
+   Each structure has 6912000 unordered pairs with exactly three active nibbles.
+   ============================================================ */
 
 static void generate_fixed_part(uint8_t fixed[16], uint64_t index, uint64_t mul, uint64_t offset)
 {
@@ -369,6 +420,7 @@ static inline void update_counters(
         ++counters[C_AT_LEAST_2_PASSIVE];
 }
 
+
 static int valid_pair(int a,int b)
 {
     unsigned d=(unsigned)(a^b);
@@ -397,7 +449,8 @@ static void brute(const uint8_t ct[4096][16], uint64_t c[NUM_COUNTERS]) {
     for(int a=0;a<4096;++a) for(int b=a+1;b<4096;++b)
         if(valid_pair(a,b)) update_counters(c,get_passive_inverse_diagonal_mask(ct[a],ct[b]));
 }
-
+/* Sort packed (diagonal value, plaintext index) by diagonal value.
+   Only pairs in equal-value groups can have a passive diagonal. */
 static int cmp_u32(const void *a,const void *b) {
     uint32_t x=*(const uint32_t*)a,y=*(const uint32_t*)b;
     return (x>y)-(x<y);
@@ -457,6 +510,7 @@ static int validate_counting(void) {
 }
 int main(void)
 {
+    if(!start_log()) { fprintf(stderr,"Cannot create result log\n"); return 1; }
     if(!self_test()) {fprintf(stderr,"Structure self-test failed\n");return 1;}
     printf("Structure self-test passed: 6912000 exact m=3 pairs\n");
     if(!validate_counting()) {fprintf(stderr,"Grouping self-test failed\n");return 1;}
@@ -521,3 +575,4 @@ int main(void)
     report("ALL KEYS FINISHED",total,total_pairs);
     return 0;
 }
+
