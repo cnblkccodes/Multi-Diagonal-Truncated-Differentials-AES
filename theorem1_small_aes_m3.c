@@ -50,10 +50,6 @@ static int log_printf(const char *fmt, ...) {
 #define TEXTS_PER_STRUCTURE  4096
 #define NUM_COUNTERS         14
 
-/* ============================================================
-   XOSHIRO128++ PRNG
-   ============================================================ */
-
 static uint32_t rng_state[4];
 
 static inline uint32_t rotl(const uint32_t x, int k)
@@ -90,25 +86,12 @@ static void init_prng(uint32_t seed)
         next_prng();
 }
 
-/* ============================================================
-   Small-AES â€” CMR05
-   State:
-       0   4   8  12
-       1   5   9  13
-       2   6  10  14
-       3   7  11  15
-   ============================================================ */
-
 static const uint8_t SMALL_AES_SBOX[16] = {
     0x6, 0xB, 0x5, 0x4,
     0x2, 0xE, 0x7, 0xA,
     0x9, 0xD, 0xF, 0xC,
     0x3, 0x1, 0x0, 0x8
 };
-
-/* ============================================================
-   GF(2^4), polynomial x^4 + x + 1
-   ============================================================ */
 
 static uint8_t gf16_mul(uint8_t a, uint8_t b)
 {
@@ -209,10 +192,6 @@ static void add_round_key(
         state[i] ^= RK[i] & 0xF;
 }
 
-/* ============================================================
-   Key schedule
-   ============================================================ */
-
 static void small_aes_key_schedule(
     const uint8_t key[KEY_BYTES],
     uint8_t round_keys[ROUNDS + 1][STATE_NIBBLES])
@@ -254,10 +233,6 @@ static void small_aes_key_schedule(
     }
 }
 
-/* ============================================================
-   Rounds
-   ============================================================ */
-
 static void small_aes_round(
     uint8_t state[STATE_NIBBLES],
     const uint8_t RK[STATE_NIBBLES])
@@ -288,15 +263,6 @@ static void small_aes_encrypt(
 
     small_aes_final_round(state, round_keys[ROUNDS]);
 }
-
-/* ============================================================
-   Experiment:
-   Active input nibble positions: 0, 5, and 10.
-   All other 13 nibbles are fixed within each structure.
-
-   Each structure contains 16*16*16 = 4096 plaintexts.
-   Each structure has 6912000 unordered pairs with exactly three active nibbles.
-   ============================================================ */
 
 static void generate_fixed_part(uint8_t fixed[16], uint64_t index, uint64_t mul, uint64_t offset)
 {
@@ -420,7 +386,6 @@ static inline void update_counters(
         ++counters[C_AT_LEAST_2_PASSIVE];
 }
 
-
 static int valid_pair(int a,int b)
 {
     unsigned d=(unsigned)(a^b);
@@ -449,8 +414,7 @@ static void brute(const uint8_t ct[4096][16], uint64_t c[NUM_COUNTERS]) {
     for(int a=0;a<4096;++a) for(int b=a+1;b<4096;++b)
         if(valid_pair(a,b)) update_counters(c,get_passive_inverse_diagonal_mask(ct[a],ct[b]));
 }
-/* Sort packed (diagonal value, plaintext index) by diagonal value.
-   Only pairs in equal-value groups can have a passive diagonal. */
+
 static int cmp_u32(const void *a,const void *b) {
     uint32_t x=*(const uint32_t*)a,y=*(const uint32_t*)b;
     return (x>y)-(x<y);
@@ -575,4 +539,3 @@ int main(void)
     report("ALL KEYS FINISHED",total,total_pairs);
     return 0;
 }
-
