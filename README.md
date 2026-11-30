@@ -91,10 +91,3 @@ Both programs count the pairs whose plaintext difference contains exactly three 
 
 All Small-AES programs check their implementation (encryption/decryption round trips, structure generation, and the fast pair-counting method against brute force) before starting the experiment and abort if a check fails.
 
-## Running time
-
-<approximate running time and hardware for each experiment>
-
-## License
-
-<license>
