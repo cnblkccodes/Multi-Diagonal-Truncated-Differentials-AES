@@ -6,9 +6,58 @@
 #include <omp.h>
 #include <math.h>
 #include <inttypes.h>
+#include <stdarg.h>
+
+/* Code::Blocks: print to the console AND save every line immediately.
+   A new timestamped file is created for each run in the working directory. */
+static FILE *result_log = NULL;
+
+static void close_result_log(void) {
+    if (result_log) {
+        fflush(result_log);
+        fclose(result_log);
+        result_log = NULL;
+    }
+}
+
+static int start_result_log(void) {
+    char filename[96];
+    time_t now = time(NULL);
+    struct tm *local = localtime(&now);
+    if (!local || strftime(filename, sizeof(filename),
+                           "sonuclar_%Y%m%d_%H%M%S.txt", local) == 0)
+        return 0;
+    result_log = fopen(filename, "w");
+    if (!result_log) return 0;
+    atexit(close_result_log);
+    fprintf(stdout, "Results will also be saved to: %s\n", filename);
+    fflush(stdout);
+    fprintf(result_log, "Results file: %s\n", filename);
+    fflush(result_log);
+    return 1;
+}
+
+static int log_printf(const char *fmt, ...) {
+    va_list ap, copy;
+    va_start(ap, fmt);
+    va_copy(copy, ap);
+    int result = vfprintf(stdout, fmt, ap);
+    fflush(stdout);
+    if (result_log) {
+        vfprintf(result_log, fmt, copy);
+        fflush(result_log);
+    }
+    va_end(copy);
+    va_end(ap);
+    return result;
+}
+
+/* Only subsequent printf calls are duplicated; cryptographic logic is unchanged. */
+#define printf(...) log_printf(__VA_ARGS__)
+
 
 #ifndef NUM_KEYS
-#define NUM_KEYS 100
+#define NUM_KEYS 125000
 #endif
 #ifndef NUM_THREADS
 #define NUM_THREADS 12
@@ -23,9 +72,14 @@
 #define ROUNDS               5
 
 #ifndef STRUCTURES_LOG2
-#define STRUCTURES_LOG2 28
+#define STRUCTURES_LOG2 16
 #endif
 #define NUM_STRUCTURES (UINT64_C(1) << STRUCTURES_LOG2)
+
+
+/* ============================================================
+   XOSHIRO128++ PRNG
+   ============================================================ */
 
 static uint32_t rng_state[4];
 
@@ -63,12 +117,30 @@ static void init_prng(uint32_t seed)
         next_prng();
 }
 
+
+/* ============================================================
+   Small-AES — CMR05
+
+   State:
+
+       0   4   8  12
+       1   5   9  13
+       2   6  10  14
+       3   7  11  15
+   ============================================================ */
+
 static const uint8_t SMALL_AES_SBOX[16] = {
     0x6, 0xB, 0x5, 0x4,
     0x2, 0xE, 0x7, 0xA,
     0x9, 0xD, 0xF, 0xC,
     0x3, 0x1, 0x0, 0x8
 };
+
+
+/* ============================================================
+   GF(2^4)
+   polynomial = x^4 + x + 1
+   ============================================================ */
 
 static uint8_t gf16_mul(uint8_t a, uint8_t b)
 {
@@ -97,6 +169,11 @@ static uint8_t gf16_mul(uint8_t a, uint8_t b)
     return result & 0xF;
 }
 
+
+/* ============================================================
+   SubBytes
+   ============================================================ */
+
 static uint8_t MUL2[16], MUL3[16];
 static void init_gf_tables(void) {
     for (int x=0;x<16;++x) {
@@ -110,6 +187,11 @@ static void sub_bytes(uint8_t state[STATE_NIBBLES])
     for (int i = 0; i < STATE_NIBBLES; ++i)
         state[i] = SMALL_AES_SBOX[state[i] & 0xF];
 }
+
+
+/* ============================================================
+   ShiftRows
+   ============================================================ */
 
 static void shift_rows(uint8_t state[STATE_NIBBLES])
 {
@@ -137,6 +219,11 @@ static void shift_rows(uint8_t state[STATE_NIBBLES])
 
     memcpy(state, tmp, STATE_NIBBLES);
 }
+
+
+/* ============================================================
+   MixColumns
+   ============================================================ */
 
 static void mix_columns(uint8_t state[STATE_NIBBLES])
 {
@@ -184,6 +271,11 @@ static void mix_columns(uint8_t state[STATE_NIBBLES])
     memcpy(state, tmp, STATE_NIBBLES);
 }
 
+
+/* ============================================================
+   AddRoundKey
+   ============================================================ */
+
 static void add_round_key(
     uint8_t state[STATE_NIBBLES],
     const uint8_t RK[STATE_NIBBLES])
@@ -192,11 +284,31 @@ static void add_round_key(
         state[i] ^= RK[i] & 0xF;
 }
 
+
+/* ============================================================
+   Key schedule
+
+   Verified against the reference Small-AES test vector:
+
+   Key = 01 23 45 67 89 ab cd ef
+
+   RK0 =
+   0 1 2 3  4 5 6 7  8 9 a b  c d e f
+
+   RK1 =
+   0 1 a 0  4 4 c 7  c d 6 c  0 0 8 3
+
+   RK2 =
+   4 8 e 6  0 c 2 1  c 1 4 d  c 1 c e
+   ============================================================ */
+
 static void small_aes_key_schedule(
     const uint8_t key[KEY_BYTES],
     uint8_t round_keys[ROUNDS + 1][STATE_NIBBLES])
 {
-    
+    /*
+     * Unpack the 64-bit master key into 16 nibbles.
+     */
     for (int i = 0; i < KEY_BYTES; ++i)
     {
         round_keys[0][2 * i] =
@@ -213,6 +325,13 @@ static void small_aes_key_schedule(
         const uint8_t *prev = round_keys[r - 1];
         uint8_t *curr = round_keys[r];
 
+        /*
+         * RotWord of the last column:
+         *
+         * (12,13,14,15) -> (13,14,15,12)
+         *
+         * followed by the Small-AES S-box.
+         */
         uint8_t temp[4];
 
         temp[0] = SMALL_AES_SBOX[prev[13]];
@@ -220,11 +339,22 @@ static void small_aes_key_schedule(
         temp[2] = SMALL_AES_SBOX[prev[15]];
         temp[3] = SMALL_AES_SBOX[prev[12]];
 
+        /*
+         * Round constant is applied to the first nibble.
+         */
         temp[0] ^= kappa;
 
+        /*
+         * First column.
+         */
         for (int j = 0; j < 4; ++j)
             curr[j] = (prev[j] ^ temp[j]) & 0xF;
 
+        /*
+         * Remaining columns:
+         *
+         * W_i = W_{i-4} XOR W_{i-1}
+         */
         for (int q = 1; q < 4; ++q)
         {
             for (int j = 0; j < 4; ++j)
@@ -235,9 +365,17 @@ static void small_aes_key_schedule(
             }
         }
 
+        /*
+         * Next round constant in GF(2^4).
+         */
         kappa = gf16_mul(0x2, kappa);
     }
 }
+
+
+/* ============================================================
+   Rounds
+   ============================================================ */
 
 static void small_aes_round(
     uint8_t state[STATE_NIBBLES],
@@ -270,6 +408,60 @@ static void small_aes_encrypt(
     small_aes_final_round(state, round_keys[ROUNDS]);
 }
 
+
+/* ============================================================
+   EXPERIMENT
+
+   Plaintext structure:
+     - nibbles ACTIVE_A and ACTIVE_B vary;
+     - both active nibbles independently take values 0,...,15;
+     - the other 14 nibbles are fixed randomly per structure.
+
+   Each structure: 256 texts, 28800 unordered pairs differing in both active nibbles.
+   Structures per key: NUM_STRUCTURES.
+   Total tested pairs per key: 28800 * NUM_STRUCTURES.
+
+   Inverse diagonals:
+
+     D0 = {0,7,10,13}
+     D1 = {1,4,11,14}
+     D2 = {2,5,8,15}
+     D3 = {3,6,9,12}
+
+   17 conditions are counted simultaneously.
+
+   1a)
+     D0 passive, others free
+     D1 passive, others free
+     D2 passive, others free
+     D3 passive, others free
+
+   1b)
+     D0,D1 passive, others free
+     D0,D2 passive, others free
+     D0,D3 passive, others free
+     D1,D2 passive, others free
+     D1,D3 passive, others free
+     D2,D3 passive, others free
+
+   2a)
+     Exactly 1 passive and 3 active inverse diagonals.
+
+   2b)
+     Exactly 2 passive and 2 active inverse diagonals.
+
+   3a)
+     At least 1 passive inverse diagonal.
+
+   3b)
+     At least 2 passive inverse diagonals.
+
+   A diagonal is passive iff all four nibble differences are 0.
+
+   The same plaintexts, ciphertexts and ciphertext pairs are used
+   for all 17 conditions.
+   ============================================================ */
+
 #define TEXTS_PER_STRUCTURE 256
 #define PAIRS_PER_STRUCTURE UINT64_C(28800)
 #ifndef ACTIVE_A
@@ -286,6 +478,13 @@ static void small_aes_encrypt(
 #endif
 #define NUM_COUNTERS         15
 
+
+/* ============================================================
+   Generate plaintext structure
+   ============================================================ */
+
+/* Bijective integer mixing modulo 2^56: no repeated structures
+   within a key. Odd multiplier and offset chosen per key. */
 static void generate_fixed_part(uint8_t fixed[BLOCK_NIBBLES],
                                 uint64_t index, uint64_t mul, uint64_t offset)
 {
@@ -311,12 +510,27 @@ static void generate_plaintext(
     plaintext[ACTIVE_B] = active_value & 0xF;
 }
 
+
+/* ============================================================
+   Test the four inverse diagonals simultaneously.
+
+   Returned mask:
+
+     bit 0 = 1 iff D0 = {0,7,10,13} is passive
+     bit 1 = 1 iff D1 = {1,4,11,14} is passive
+     bit 2 = 1 iff D2 = {2,5,8,15} is passive
+     bit 3 = 1 iff D3 = {3,6,9,12} is passive
+   ============================================================ */
+
 static inline uint8_t get_passive_inverse_diagonal_mask(
     const uint8_t c1[BLOCK_NIBBLES],
     const uint8_t c2[BLOCK_NIBBLES])
 {
     uint8_t mask = 0;
 
+    /*
+     * D0 = {0,7,10,13}
+     */
     if (((c1[0]  ^ c2[0])  == 0) &&
         ((c1[7]  ^ c2[7])  == 0) &&
         ((c1[10] ^ c2[10]) == 0) &&
@@ -325,6 +539,9 @@ static inline uint8_t get_passive_inverse_diagonal_mask(
         mask |= 0x1;
     }
 
+    /*
+     * D1 = {1,4,11,14}
+     */
     if (((c1[1]  ^ c2[1])  == 0) &&
         ((c1[4]  ^ c2[4])  == 0) &&
         ((c1[11] ^ c2[11]) == 0) &&
@@ -333,6 +550,9 @@ static inline uint8_t get_passive_inverse_diagonal_mask(
         mask |= 0x2;
     }
 
+    /*
+     * D2 = {2,5,8,15}
+     */
     if (((c1[2]  ^ c2[2])  == 0) &&
         ((c1[5]  ^ c2[5])  == 0) &&
         ((c1[8]  ^ c2[8])  == 0) &&
@@ -341,6 +561,9 @@ static inline uint8_t get_passive_inverse_diagonal_mask(
         mask |= 0x4;
     }
 
+    /*
+     * D3 = {3,6,9,12}
+     */
     if (((c1[3]  ^ c2[3])  == 0) &&
         ((c1[6]  ^ c2[6])  == 0) &&
         ((c1[9]  ^ c2[9])  == 0) &&
@@ -352,6 +575,14 @@ static inline uint8_t get_passive_inverse_diagonal_mask(
     return mask;
 }
 
+
+
+/* Packed-state accelerated Small-AES. Each nibble occupies 4 bits of uint64_t.
+   T[i][x] is the full linear contribution of SBOX[x] at input position i
+   through ShiftRows and MixColumns. The final round can be omitted ONLY for
+   inverse-diagonal zero-difference classification: bijective S-boxes and
+   the last XOR key preserve equality; ShiftRows maps each pre-final column
+   exactly to one output inverse diagonal. */
 static uint64_t ROUND_T[16][16];
 static inline uint64_t pack_state(const uint8_t a[16]) {
     uint64_t x=0;
@@ -381,7 +612,8 @@ static inline uint64_t fast_pre_final(uint64_t s,const uint64_t rk[ROUNDS+1]) {
     for(int r=1;r<ROUNDS;++r) s=fast_round(s,rk[r]);
     return s;
 }
-
+/* Packed state pre-final columns are equivalent to output inverse diagonals.
+   For grouped(), present these four columns as the usual inverse diagonals. */
 static inline void pre_final_to_virtual_ciphertext(uint64_t s,uint8_t ct[16]) {
     static const uint8_t pos[4][4]={{0,7,10,13},{1,4,11,14},{2,5,8,15},{3,6,9,12}};
     for(int d=0;d<4;++d)
@@ -399,7 +631,8 @@ static int validate_fast_cipher(void) {
             for(int i=0;i<16;++i) plain[i]=(uint8_t)((v*13+i*7+k*3)&15);
             memcpy(a,plain,16); small_aes_encrypt(a,rk);
             pre_final_to_virtual_ciphertext(fast_pre_final(pack_state(plain),prk),b);
-            
+            /* Equality is preserved for each coordinate across plaintexts,
+               not actual nibble values. Check with a second plaintext. */
             uint8_t plain2[16],a2[16],b2[16];
             for(int i=0;i<16;++i) plain2[i]=(uint8_t)((v*9+i*11+k*5+1)&15);
             memcpy(a2,plain2,16); small_aes_encrypt(a2,rk);
@@ -410,6 +643,10 @@ static int validate_fast_cipher(void) {
     return 1;
 }
 
+/* ============================================================
+   Count number of passive inverse diagonals.
+   ============================================================ */
+
 static inline int popcount4(uint8_t x)
 {
     return
@@ -418,6 +655,11 @@ static inline int popcount4(uint8_t x)
         ((x >> 2) & 1) +
         ((x >> 3) & 1);
 }
+
+
+/* ============================================================
+   Counter indices
+   ============================================================ */
 
 enum
 {
@@ -441,6 +683,7 @@ enum
     C_EXACTLY_3_PASSIVE
 };
 
+
 static const char *COUNTER_NAMES[NUM_COUNTERS] =
 {
     "D0 passive; D1,D2,D3 free",
@@ -463,12 +706,27 @@ static const char *COUNTER_NAMES[NUM_COUNTERS] =
     "Exactly 3 passive + 1 active"
 };
 
+
+/* ============================================================
+   Update all 14 counters for one ciphertext pair.
+   ============================================================ */
+
 static inline void update_counters(
     uint64_t counters[NUM_COUNTERS],
     uint8_t mask)
 {
     int number_of_passive =
         popcount4(mask);
+
+
+    /*
+     * ========================================================
+     * 1a)
+     *
+     * One SPECIFIED inverse diagonal is passive.
+     * The other three inverse diagonals are FREE.
+     * ========================================================
+     */
 
     if (mask & 0x1)
         ++counters[C_D0];
@@ -481,6 +739,16 @@ static inline void update_counters(
 
     if (mask & 0x8)
         ++counters[C_D3];
+
+
+    /*
+     * ========================================================
+     * 1b)
+     *
+     * Two SPECIFIED inverse diagonals are passive.
+     * The other two inverse diagonals are FREE.
+     * ========================================================
+     */
 
     if ((mask & 0x3) == 0x3)
         ++counters[C_D0_D1];
@@ -500,8 +768,32 @@ static inline void update_counters(
     if ((mask & 0xC) == 0xC)
         ++counters[C_D2_D3];
 
+
+    /*
+     * ========================================================
+     * 2a)
+     *
+     * EXACTLY one passive inverse diagonal.
+     * Therefore the other three MUST be active.
+     *
+     * It does not matter which inverse diagonal is passive.
+     * ========================================================
+     */
+
     if (number_of_passive == 1)
         ++counters[C_EXACTLY_1_PASSIVE];
+
+
+    /*
+     * ========================================================
+     * 2b)
+     *
+     * EXACTLY two passive inverse diagonals.
+     * Therefore the other two MUST be active.
+     *
+     * It does not matter which two are passive.
+     * ========================================================
+     */
 
     if (number_of_passive == 2)
         ++counters[C_EXACTLY_2_PASSIVE];
@@ -509,12 +801,51 @@ static inline void update_counters(
     if (number_of_passive == 3)
         ++counters[C_EXACTLY_3_PASSIVE];
 
+
+    /*
+     * ========================================================
+     * 3a)
+     *
+     * AT LEAST one passive inverse diagonal.
+     *
+     * Thus:
+     *   1 passive
+     *   2 passive
+     *   3 passive
+     *   4 passive
+     *
+     * are all accepted.
+     * ========================================================
+     */
+
     if (number_of_passive >= 1)
         ++counters[C_AT_LEAST_1_PASSIVE];
+
+
+    /*
+     * ========================================================
+     * 3b)
+     *
+     * AT LEAST two passive inverse diagonals.
+     *
+     * Thus:
+     *   2 passive
+     *   3 passive
+     *   4 passive
+     *
+     * are all accepted.
+     * ========================================================
+     */
 
     if (number_of_passive >= 2)
         ++counters[C_AT_LEAST_2_PASSIVE];
 }
+
+
+/* ============================================================
+   Main
+   ============================================================ */
+
 
 #ifndef BRUTE_FORCE
 #define BRUTE_FORCE 0
@@ -527,7 +858,8 @@ static void brute(const uint8_t ct[256][16], uint64_t c[NUM_COUNTERS]) {
     for(int a=0;a<256;++a) for(int b=a+1;b<256;++b)
         if(valid_pair(a,b)) update_counters(c,get_passive_inverse_diagonal_mask(ct[a],ct[b]));
 }
-
+/* Sort packed (diagonal value, plaintext index) by diagonal value.
+   Only pairs in equal-value groups can have a passive diagonal. */
 static int cmp_u32(const void *a,const void *b) {
     uint32_t x=*(const uint32_t*)a,y=*(const uint32_t*)b;
     return (x>y)-(x<y);
@@ -603,6 +935,10 @@ static int validate_structure(void) {
 
 int main(void)
 {
+    if (!start_result_log()) {
+        fprintf(stderr, "ERROR: Cannot create results log in working directory.\n");
+        return 1;
+    }
     init_gf_tables();
     init_round_tables();
     if(!validate_fast_cipher()) { fprintf(stderr,"Packed cipher self-test failed\n"); return 1; }
